@@ -1,0 +1,152 @@
+{
+  "name": "TrainAI — Analytics Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "analytics-agent",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and extract fields from webhook body\nconst body = $input.first().json.body ?? $input.first().json;\nconst message = body.message?.trim();\nif (!message) throw new Error('message is required');\nreturn [{\n  json: {\n    message,\n    sessionId: body.sessionId ?? 'default',\n    history: body.history ?? [],\n    userId: body.userId ?? 'anonymous'\n  }\n}];"
+      },
+      "id": "parse-input",
+      "name": "Parse & Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.message }}",
+        "options": {
+          "systemMessage": "You are an expert data analyst AI. The user will ask a question about company data stored in a PostgreSQL database (Supabase).\n\nYour task:\n1. Understand the user's question.\n2. Generate a safe, read-only SQL SELECT query to answer it.\n3. The SQL will be executed. You will receive the dataset.\n4. Analyse the data, generate a summary insight, and decide on the best visualization.\n\nAVAILABLE TABLES (replace with your actual schema):\n- sales(id, date, region, product, revenue, units, created_at)\n\nRULES:\n- Only generate SELECT statements. Never INSERT, UPDATE, DELETE, DROP, or TRUNCATE.\n- Limit results to 500 rows maximum.\n- Use parameterised table/column names, not user-supplied strings in WHERE clauses.\n- Return ONLY valid JSON — no markdown fences, no extra text.\n\nOUTPUT FORMAT — choose ONE:\n{\n  \"type\": \"sql_query\",\n  \"sql\": \"SELECT ...\",\n  \"intent\": \"brief description of what this query answers\"\n}\nOR if no query is needed:\n{\n  \"type\": \"direct_answer\",\n  \"message\": \"plain text answer\"\n}"
+        }
+      },
+      "id": "ai-sql-generator",
+      "name": "AI: Generate SQL",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1,
+      "position": [680, 300],
+      "credentials": {
+        "openAiApi": { "id": "openai-creds", "name": "OpenAI" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.message?.content ?? $input.first().json.text ?? $input.first().json;\nlet parsed;\ntry {\n  parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;\n} catch {\n  throw new Error('AI returned invalid JSON: ' + String(raw).slice(0, 200));\n}\n\nif (parsed.type === 'direct_answer') {\n  return [{ json: { _route: 'direct', message: parsed.message } }];\n}\nif (parsed.type === 'sql_query') {\n  // Basic safety check: must start with SELECT\n  const sql = parsed.sql.trim();\n  if (!/^SELECT\\s/i.test(sql)) throw new Error('Only SELECT queries are allowed.');\n  return [{ json: { _route: 'query', sql, intent: parsed.intent } }];\n}\nthrow new Error('Unknown AI response type: ' + parsed.type);"
+      },
+      "id": "route-ai-output",
+      "name": "Route AI Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "supabase-query",
+      "name": "Execute SQL on Supabase",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1120, 180],
+      "credentials": {
+        "postgres": { "id": "supabase-pg-creds", "name": "Supabase PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Intent: {{ $('route-ai-output').item.json.intent }}\nDataset (first 5 rows): {{ JSON.stringify($input.all().slice(0,5).map(i=>i.json)) }}\nTotal rows: {{ $input.all().length }}",
+        "options": {
+          "systemMessage": "You are a senior data analyst. Given a query intent and dataset, you must:\n1. Write a concise (1-2 sentence) summary insight for business users.\n2. Choose the best chart type: line | bar | pie | scatter | table | metric\n   - line: trends over time\n   - bar: comparison by category\n   - pie: part-of-whole proportions (max 7 slices)\n   - scatter: correlation between two numeric columns\n   - table: raw tabular data or many columns\n   - metric: single KPI number\n3. Identify the x and y column names from the dataset.\n4. Optionally identify a 'series' column for multi-series charts.\n\nReturn ONLY valid JSON — no markdown:\n{\n  \"summary\": \"...\",\n  \"visualization\": {\n    \"chart\": \"line|bar|pie|scatter|table|metric\",\n    \"x\": \"column_name\",\n    \"y\": \"column_name\",\n    \"series\": \"optional_column_name_or_null\"\n  }\n}"
+        }
+      },
+      "id": "ai-viz-generator",
+      "name": "AI: Generate Visualization Spec",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1,
+      "position": [1340, 180],
+      "credentials": {
+        "openAiApi": { "id": "openai-creds", "name": "OpenAI" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const vizRaw = $input.first().json.message?.content ?? $input.first().json.text;\nlet vizParsed;\ntry {\n  vizParsed = typeof vizRaw === 'string' ? JSON.parse(vizRaw) : vizRaw;\n} catch {\n  throw new Error('AI viz spec returned invalid JSON');\n}\n\nconst dataset = $('supabase-query').all().map(i => i.json);\n\nreturn [{\n  json: {\n    type: 'visualization',\n    summary: vizParsed.summary,\n    data: dataset,\n    visualization: {\n      chart: vizParsed.visualization.chart,\n      x: vizParsed.visualization.x,\n      y: vizParsed.visualization.y,\n      series: vizParsed.visualization.series ?? undefined\n    }\n  }\n}];"
+      },
+      "id": "assemble-viz-response",
+      "name": "Assemble Visualization Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{\n  json: {\n    type: 'message',\n    message: $input.first().json.message\n  }\n}];"
+      },
+      "id": "assemble-message-response",
+      "name": "Assemble Message Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $input.first().json }}"
+      },
+      "id": "respond-to-webhook",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1780, 300]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Parse & Validate Input", "type": "main", "index": 0 }]]
+    },
+    "Parse & Validate Input": {
+      "main": [[{ "node": "AI: Generate SQL", "type": "main", "index": 0 }]]
+    },
+    "AI: Generate SQL": {
+      "main": [[{ "node": "Route AI Output", "type": "main", "index": 0 }]]
+    },
+    "Route AI Output": {
+      "main": [
+        [{ "node": "Execute SQL on Supabase", "type": "main", "index": 0 }],
+        [{ "node": "Assemble Message Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Execute SQL on Supabase": {
+      "main": [[{ "node": "AI: Generate Visualization Spec", "type": "main", "index": 0 }]]
+    },
+    "AI: Generate Visualization Spec": {
+      "main": [[{ "node": "Assemble Visualization Response", "type": "main", "index": 0 }]]
+    },
+    "Assemble Visualization Response": {
+      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]]
+    },
+    "Assemble Message Response": {
+      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": ["trainai", "analytics"],
+  "pinData": {}
+}
